@@ -1,27 +1,85 @@
-name: Deploy Sanad to GitHub Pages
+name: Build and deploy Sanad
 on:
   push:
     branches: [main]
   workflow_dispatch:
 permissions:
-  contents: read
+  contents: write
   pages: write
   id-token: write
 concurrency:
-  group: pages
-  cancel-in-progress: true
+  group: sanad-build
+  cancel-in-progress: false
 jobs:
+  build:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Unpack app sources from payload.b64 and commit them
+        run: |
+          if [ -f payload.b64 ]; then
+            mkdir -p app
+            base64 -d payload.b64 | tar -xz -C app
+            git rm -rq --ignore-unmatch index.html app.js style.css sw.js manifest.webmanifest icon.svg config.js
+            git rm -q payload.b64
+            git add app
+            git -c user.name=sanad-ci -c user.email=ci@users.noreply.github.com commit -qm "Update Sanad sources [skip ci]"
+            git push
+          fi
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: subosito/flutter-action@v2
+        with:
+          flutter-version: '3.50.1'
+          channel: stable
+          cache: true
+      - name: Add Android and web platform files
+        run: |
+          flutter create --platforms=android,web --project-name sanad --org com.sanad _gen
+          cp -r _gen/android app/android
+          cp -r _gen/web app/web
+          M=app/android/app/src/main/AndroidManifest.xml
+          sed -i 's|android:label="[^"]*"|android:label="سند"|' $M
+          sed -i '0,/<application/s//<uses-permission android:name="android.permission.INTERNET"\/>\n    <application/' $M
+          if [ -d app/branding/res ]; then cp -r app/branding/res/. app/android/app/src/main/res/; fi
+      - name: Dependencies and tests
+        working-directory: app
+        run: |
+          flutter pub get
+          flutter test
+      - name: Build APK
+        working-directory: app
+        run: flutter build apk --release --build-number=${{ github.run_number }} --build-name=1.0.${{ github.run_number }}
+      - name: Build web
+        working-directory: app
+        run: |
+          flutter build web --release --no-wasm-dry-run --base-href /sanad/ --build-number=${{ github.run_number }}
+          echo '{"version":"1.0.${{ github.run_number }}","build":${{ github.run_number }},"apk":"https://github.com/${{ github.repository }}/releases/latest/download/sanad.apk"}' > build/web/version.json
+      - name: Name the APK
+        run: cp app/build/app/outputs/flutter-apk/app-release.apk sanad.apk
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sanad-apk
+          path: sanad.apk
+      - name: Publish release with APK
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: v1.0.${{ github.run_number }}
+          name: Sanad 1.0.${{ github.run_number }}
+          files: sanad.apk
+          make_latest: true
+      - uses: actions/configure-pages@v5
+      - uses: actions/upload-pages-artifact@v3
+        with:
+          path: app/build/web
   deploy:
+    needs: build
     runs-on: ubuntu-latest
     environment:
       name: github-pages
       url: ${{ steps.d.outputs.page_url }}
     steps:
-      - uses: actions/checkout@v4
-      - run: rm -rf .git .github schema.sql
-      - uses: actions/configure-pages@v5
-      - uses: actions/upload-pages-artifact@v3
-        with:
-          path: .
       - id: d
         uses: actions/deploy-pages@v4
